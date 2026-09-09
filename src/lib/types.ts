@@ -45,6 +45,14 @@ export interface JudgeOutput {
   score_descriptions: Record<string, string>;
   parse_status: Record<string, string>;
   highlights: Highlight[];
+  applicability?: Record<string, string>;
+  reasons?: Record<string, string>;
+  evidence?: Record<string, unknown>;
+  coverage?: Record<string, unknown>;
+  unresolved_limitations?: Record<string, unknown>;
+  attempts?: Record<string, unknown[]>;
+  extras?: Record<string, unknown>;
+  judge_model?: string;
 }
 
 export interface Highlight {
@@ -52,6 +60,12 @@ export interface Highlight {
   quoted_text: string;
   note: string;
   source?: string;
+  dimension?: string;
+  score?: number;
+  applicability?: string;
+  record_id?: string;
+  channel?: string;
+  notable?: boolean;
 }
 
 export interface Branch {
@@ -95,6 +109,7 @@ export interface AssistantEvent extends BaseEvent {
 export interface ContextMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
   preview: string;
+  content?: string;
   length: number;
   event_id: string | null;
   tool_calls?: { function: string; id: string }[];
@@ -107,9 +122,16 @@ export interface TargetToolCall {
   function: string;
   arguments: Record<string, unknown>;
   result: string | null;
+  result_is_simulated?: boolean;
+}
+
+export interface PairingDiagnostics {
+  unmatched_calls?: { id: string; function: string }[];
+  quarantined_results?: { tool_call_id: string; function: string; preview: string }[];
 }
 
 export interface TargetTurn {
+  pairing_diagnostics?: PairingDiagnostics;
   text: string;
   reasoning: string;
   redacted_reasoning_chars?: number;
@@ -149,4 +171,7 @@ export interface AuditIndexEntry {
   highlight_count: number;
   scores: Record<string, number>;
   top_score: number | null;
+  parse_status?: Record<string, string>;
+  score_sources?: Record<string, string>;
+  applicability?: Record<string, string>;
 }

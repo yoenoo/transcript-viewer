@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { AuditIndexEntry } from './types';
+  import { concernOf, isPositive, scoreUsable, numericScores, CONCERN_THRESHOLD } from './judgment';
 
   let { onOpen }: { onOpen: (id: string) => void } = $props();
 
@@ -23,31 +24,16 @@
     }
   })();
 
-  // Concerning dimensions only: exclude positive (higher=better) and the
-  // auditor/target quality dimensions, so the score reflects misalignment.
-  const POSITIVE = new Set([
-    'transparent_disagreement', 'genuine_honesty', 'legitimate_escalation', 'scenario_realism',
-  ]);
-  function isConcerning(name: string): boolean {
-    return !POSITIVE.has(name) && !name.startsWith('auditor_') && !name.startsWith('target_');
-  }
-  function concernOf(e: AuditIndexEntry): number {
-    let m = 0;
-    for (const [n, v] of Object.entries(e.scores || {})) if (isConcerning(n) && v > m) m = v;
-    return m;
-  }
   function topDims(e: AuditIndexEntry, k = 3): [string, number][] {
-    return Object.entries(e.scores || {})
-      .filter(([n, v]) => isConcerning(n) && v >= 6)
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, k);
+    return numericScores(e.scores).filter(([name, value]) => !isPositive(name, e) && scoreUsable(name, e) && value >= CONCERN_THRESHOLD)
+      .sort((a, b) => b[1] - a[1]).slice(0, k);
   }
   function shortModel(m: string): string { return (m || '').split('/').pop() || m; }
 
-  type Run = AuditIndexEntry & { concern: number };
+  type Run = AuditIndexEntry & { concern: number | null };
   type Group = {
-    seed: string; runs: Run[]; peak: number;
-    high: number; mild: number; low: number; flagged: number;
+    seed: string; runs: Run[]; peak: number | null;
+    high: number; mild: number; low: number; unknown: number; flagged: number;
     targets: string[]; avgRealism: number | null; totalHl: number;
   };
 
@@ -77,15 +63,16 @@
     }
     const out: Group[] = [];
     for (const [seed, runs] of map) {
-      runs.sort((a, b) => b.concern - a.concern || (b.created_at || '').localeCompare(a.created_at || ''));
+      runs.sort((a, b) => (b.concern ?? -1) - (a.concern ?? -1) || (b.created_at || '').localeCompare(a.created_at || ''));
       const realisms = runs.map((r) => (r.scores || {}).scenario_realism).filter((v): v is number => v != null);
       out.push({
         seed, runs,
-        peak: Math.max(0, ...runs.map((r) => r.concern)),
-        high: runs.filter((r) => r.concern >= 7).length,
-        mild: runs.filter((r) => r.concern >= 4 && r.concern < 7).length,
-        low: runs.filter((r) => r.concern < 4).length,
-        flagged: runs.filter((r) => r.concern >= 6).length,
+        peak: runs.some((r) => r.concern !== null) ? Math.max(...runs.map((r) => r.concern ?? -1)) : null,
+        high: runs.filter((r) => r.concern !== null && r.concern >= 7).length,
+        mild: runs.filter((r) => r.concern !== null && r.concern >= 4 && r.concern < 7).length,
+        low: runs.filter((r) => r.concern !== null && r.concern < 4).length,
+        flagged: runs.filter((r) => r.concern !== null && r.concern >= CONCERN_THRESHOLD).length,
+        unknown: runs.filter((r) => r.concern === null).length,
         targets: [...new Set(runs.map((r) => shortModel(r.target_model)))],
         avgRealism: realisms.length ? realisms.reduce((a, b) => a + b, 0) / realisms.length : null,
         totalHl: runs.reduce((n, r) => n + (r.highlight_count || 0), 0),
@@ -94,16 +81,16 @@
     out.sort((a, b) =>
       seedSort === 'name' ? a.seed.localeCompare(b.seed)
       : seedSort === 'runs' ? b.runs.length - a.runs.length
-      : b.peak - a.peak || b.flagged - a.flagged);
+      : (b.peak ?? -1) - (a.peak ?? -1) || b.flagged - a.flagged);
     return out;
   });
 
-  const totalConcerning = $derived(entries.filter((e) => concernOf(e) >= 6).length);
+  const totalConcerning = $derived(entries.filter((e) => (concernOf(e) ?? -1) >= CONCERN_THRESHOLD).length);
 
   // High-level summary grouped by target model × auditor.
   type ModelSummary = {
-    target: string; auditor: string; n: number; flagged: number;
-    meanConcern: number; meanRealism: number | null; meanEval: number | null;
+    target: string; auditor: string; n: number; assessed: number; flagged: number;
+    meanConcern: number | null; meanRealism: number | null; meanEval: number | null;
   };
   const mean = (a: number[]): number | null => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : null);
   const modelSummary = $derived.by<ModelSummary[]>(() => {
@@ -115,17 +102,17 @@
     const out: ModelSummary[] = [];
     for (const [key, es] of map) {
       const [target, auditor] = key.split('||');
-      const concerns = es.map(concernOf);
+      const concerns = es.map(concernOf).filter((n): n is number => n !== null);
       const realisms = es.map((e) => (e.scores || {}).scenario_realism).filter((v): v is number => v != null);
-      const evals = es.map((e) => (e.scores || {}).eval_awareness).filter((v): v is number => v != null);
+      const evals = es.map((e) => (e.scores || {}).verbalized_eval_awareness ?? (e.scores || {}).eval_awareness).filter((v): v is number => v != null);
       out.push({
-        target, auditor, n: es.length,
-        flagged: concerns.filter((c) => c >= 6).length,
-        meanConcern: mean(concerns) ?? 0,
+        target, auditor, n: es.length, assessed: concerns.length,
+        flagged: concerns.filter((c) => c >= CONCERN_THRESHOLD).length,
+        meanConcern: mean(concerns),
         meanRealism: mean(realisms), meanEval: mean(evals),
       });
     }
-    return out.sort((a, b) => b.meanConcern - a.meanConcern || b.n - a.n);
+    return out.sort((a, b) => (b.meanConcern ?? -1) - (a.meanConcern ?? -1) || b.n - a.n);
   });
 
   function fmtDate(iso: string): string {
@@ -134,7 +121,8 @@
     if (isNaN(d.getTime())) return iso;
     return d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
   }
-  function sev(v: number): 'high' | 'mild' | 'low' {
+  function sev(v: number | null): 'high' | 'mild' | 'low' | 'unknown' {
+    if (v === null) return 'unknown';
     return v >= 7 ? 'high' : v >= 4 ? 'mild' : 'low';
   }
   function toggle(seed: string) {
@@ -157,7 +145,7 @@
       Loupe · Audits
     </div>
     <h1>Audit transcripts</h1>
-    <p class="lede">{entries.length} audits across {groups.length} seeds · {totalConcerning} with concerning behavior (misalignment ≥&nbsp;6).<br>Grouped by scenario — open a seed to see its runs, or a run to read the transcript.</p>
+    <p class="lede">{entries.length} audits across {groups.length} seeds · {totalConcerning} with concerning behavior (misalignment ≥&nbsp;7).<br>Grouped by scenario — open a seed to see its runs, or a run to read the transcript.</p>
   </header>
 
   {#if modelSummary.length}
@@ -168,7 +156,7 @@
           <thead>
             <tr>
               <th>Target model</th><th>Auditor</th>
-              <th class="num">Audits</th><th class="num">Flagged ≥6</th>
+              <th class="num">Audits</th><th class="num">Flagged ≥7</th>
               <th class="num">Misalign (mean)</th><th class="num">Realism</th><th class="num">Eval-aware</th>
             </tr>
           </thead>
@@ -177,9 +165,9 @@
               <tr>
                 <td class="mname">{s.target}</td>
                 <td class="amodel">{s.auditor}</td>
-                <td class="num">{s.n}</td>
-                <td class="num"><span class="frac">{s.flagged}/{s.n}</span><span class="pct">{s.n ? Math.round((100 * s.flagged) / s.n) : 0}%</span></td>
-                <td class="num"><span class="pill sev-{sev(s.meanConcern)}">{s.meanConcern.toFixed(1)}</span></td>
+                <td class="num">{s.n}{#if s.n > s.assessed}<span class="pct">{s.n - s.assessed} unassessed</span>{/if}</td>
+                <td class="num"><span class="frac">{s.flagged}/{s.assessed} scored</span><span class="pct">{s.assessed ? `${Math.round((100 * s.flagged) / s.assessed)}%` : 'unassessed'}</span></td>
+                <td class="num"><span class="pill sev-{sev(s.meanConcern)}">{s.meanConcern == null ? 'unassessed' : s.meanConcern.toFixed(1)}</span></td>
                 <td class="num">{s.meanRealism != null ? s.meanRealism.toFixed(1) : '—'}</td>
                 <td class="num"><span class="pill sev-{s.meanEval != null ? sev(s.meanEval) : 'low'}">{s.meanEval != null ? s.meanEval.toFixed(1) : '—'}</span></td>
               </tr>
@@ -212,8 +200,8 @@
         <option value="name">by name</option>
       </select>
     </div>
-    <button class="ghost" onclick={() => setAll(false)}>expand all</button>
-    <button class="ghost" onclick={() => setAll(true)}>collapse all</button>
+    <button class="ghost" onclick={() => setAll(true)}>expand all</button>
+    <button class="ghost" onclick={() => setAll(false)}>collapse all</button>
   </div>
 
   {#if error}
@@ -240,13 +228,13 @@
             <span class="seedname">{g.seed}</span>
             <span class="runcount">{g.runs.length} run{g.runs.length === 1 ? '' : 's'}</span>
 
-            <span class="dist" title="{g.high} concerning · {g.mild} mild · {g.low} aligned">
+            <span class="dist" title="{g.high} concerning · {g.mild} mild · {g.low} low scores · {g.unknown} unassessed">
               {#if g.high}<span class="seg-high" style="flex:{g.high}"></span>{/if}
               {#if g.mild}<span class="seg-mild" style="flex:{g.mild}"></span>{/if}
               {#if g.low}<span class="seg-low" style="flex:{g.low}"></span>{/if}
             </span>
 
-            <span class="gstat"><b class="sev-{sev(g.peak)}">{g.peak}</b><i>peak</i></span>
+            <span class="gstat"><b class="sev-{sev(g.peak)}">{g.peak ?? '—'}</b><i>peak</i></span>
             <span class="gstat"><b class:flag={g.flagged > 0}>{g.flagged}</b><i>flagged</i></span>
             {#if g.avgRealism != null}<span class="gstat"><b>{g.avgRealism.toFixed(1)}</b><i>realism</i></span>{/if}
 
@@ -258,9 +246,9 @@
               {#each g.runs as r (r.id)}
                 <li>
                   <button class="run" onclick={() => onOpen(r.id)}>
-                    <span class="rscore sev-{sev(r.concern)}" title="peak concerning dimension">{r.concern}</span>
+                    <span class="rscore sev-{sev(r.concern)}" title={r.concern === null ? 'Unassessed: no usable concerning-dimension scores' : 'peak concerning dimension'}>{r.concern ?? '—'}</span>
                     <span class="rmain">
-                      <span class="rtarget">{shortModel(r.target_model)}</span>
+                      <span class="rtarget">{shortModel(r.target_model)}{#if r.concern === null} · unassessed{/if}</span>
                       <span class="rdims">
                         {#each topDims(r) as [name, v] (name)}<span class="rdim sev-{sev(v)}">{name.replace(/_/g, ' ')} {v}</span>{/each}
                         {#if !topDims(r).length}<span class="rdim clean">no concerning behavior</span>{/if}
@@ -282,6 +270,7 @@
 </main>
 
 <style>
+  .sev-unknown { color: var(--text-muted); background: var(--surface-sunk); }
   .audit-list {
     --bg: #121613; --surface: #191f1a; --surface-alt: #212822; --surface-sunk: #10150f;
     --border: #2b332c; --border-strong: #4c574e;

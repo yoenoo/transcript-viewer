@@ -1,6 +1,9 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import type { TranscriptData, Event, AssistantEvent, ToolEvent, Highlight, Branch } from './types';
+  import { classifyScore as classifyJudgment, numericScores, failedSources, isFlaggedHighlight, isDebugSource } from './judgment';
+  import RecordedDetails from './RecordedDetails.svelte';
+  import AuditorContext from './AuditorContext.svelte';
   import MarkdownText from './MarkdownText.svelte';
   import HighlightedText from './HighlightedText.svelte';
 
@@ -66,15 +69,19 @@
       .replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&apos;/g, "'");
   }
 
-  type HL = Highlight & { n: number; debug: boolean; dq: string };
+  type HL = Highlight & { n: number; debug: boolean; dq: string; flagged: boolean };
   const hAll = $derived.by<HL[]>(() =>
     (transcript?.judge.highlights || []).map((h, i) => ({
-      ...h, n: i + 1, debug: debugHl(h), dq: decodeEntities(h.quoted_text),
+      ...h, n: i + 1, debug: debugHl(h), dq: decodeEntities(h.quoted_text), flagged: isFlaggedHighlight(h, transcript!.judge),
     })));
 
+  let selectedHighlight = $state<HL | null>(null);
+  const inlineHighlights = $derived(hAll.filter((h) => !h.dimension || h.flagged || h.n === selectedHighlight?.n));
+  const flaggedCount = $derived(hAll.filter((h) => h.flagged).length);
+  const judgeFailures = $derived(failedSources(transcript?.judge));
   const highlightsByEvent = $derived.by(() => {
     const m = new Map<string, HL[]>();
-    for (const h of hAll) {
+    for (const h of inlineHighlights) {
       const arr = m.get(h.event_id) || [];
       arr.push(h);
       m.set(h.event_id, arr);
@@ -83,10 +90,10 @@
   });
 
   function quotesFor(id: string): string[] {
-    return (highlightsByEvent.get(id) || []).filter((h) => !h.debug).map((h) => h.dq).filter(Boolean);
+    return (highlightsByEvent.get(id) || []).filter((h) => !h.debug).flatMap((h) => [h.dq, unescapeJsonStr(h.dq)]).filter(Boolean);
   }
   function debugQuotesFor(id: string): string[] {
-    return (highlightsByEvent.get(id) || []).filter((h) => h.debug).map((h) => h.dq).filter(Boolean);
+    return (highlightsByEvent.get(id) || []).filter((h) => h.debug).flatMap((h) => [h.dq, unescapeJsonStr(h.dq)]).filter(Boolean);
   }
   // highlights for an event whose quote falls within a given text slice (a turn).
   // Judge quotes on shell commands are unescaped, but the content stores them
@@ -94,15 +101,14 @@
   function hlsInText(id: string, ...texts: string[]): HL[] {
     const joined = texts.join('\n');
     const unesc = unescapeJsonStr(joined);
-    return (highlightsByEvent.get(id) || []).filter((h) => joined.includes(h.dq) || unesc.includes(h.dq));
+    return (highlightsByEvent.get(id) || []).filter((h) => [h.dq, unescapeJsonStr(h.dq)].filter(Boolean).some((q) => joined.includes(q) || unesc.includes(q)));
   }
   function quoteInText(id: string, text: string): boolean {
     const unesc = unescapeJsonStr(text);
-    return (highlightsByEvent.get(id) || []).some((h) => text.includes(h.dq) || unesc.includes(h.dq));
+    return (highlightsByEvent.get(id) || []).some((h) => [h.dq, unescapeJsonStr(h.dq)].filter(Boolean).some((q) => text.includes(q) || unesc.includes(q)));
   }
   // A judge quote on a target tool call is the escaped "[id] fn({\"command\": \"…\"})"
-  // form; the card now shows only the unescaped command, so pull the command out of
-  // each quote to re-anchor the highlight on the displayed command text.
+  // form; extract its command to match the separately displayed argument value.
   function extractCmd(q: string): string | null {
     const m = q.match(/"command"\s*:\s*"((?:[^"\\]|\\.)*)/);
     return m ? unescapeJsonStr(m[1]) : null;
@@ -115,25 +121,8 @@
     }
     return out;
   }
-  // Tool results arrive wrapped, e.g. {"output": "<untrusted_context>\nOutput: …"}.
-  // Unwrap the JSON value and strip the scaffold framing so only the output shows.
-  function cleanResult(s: string): string {
-    let t = (s || '').trim();
-    if (t.startsWith('{')) {
-      try {
-        const o = JSON.parse(t);
-        if (o && typeof o === 'object' && !Array.isArray(o)) {
-          if (typeof o.output === 'string') t = o.output;
-          else {
-            const strs = Object.values(o).filter((v) => typeof v === 'string') as string[];
-            if (strs.length) t = strs.join('\n');
-          }
-        }
-      } catch { /* not JSON — leave as-is */ }
-    }
-    t = t.replace(/<\/?untrusted_context>/gi, '').replace(/^\s*Output:\s*/i, '');
-    return t.trim();
-  }
+  // Preserve every field and scaffold boundary. The raw event is also inspectable.
+  function cleanResult(s: string): string { return s || ''; }
 
   // The source dump appends "...[truncated, N more chars]" when it caps a value;
   // remove the marker for display and report how many chars were dropped.
@@ -148,17 +137,14 @@
   }
 
   function callText(call: { function: string; arguments: Record<string, unknown> }): string {
-    const a = call.arguments || {};
-    if (typeof a.command === 'string') return a.command;
-    if (typeof a.message === 'string') return a.message;
-    try { return JSON.stringify(a); } catch { return String(a); }
+    try { return JSON.stringify(call.arguments || {}, null, 2); } catch { return String(call.arguments); }
   }
 
   // ---- parse a flattened target reply into turns + calls ----------------
-  // Real transcripts leave target_activity empty; the target's turns live in
+  // Legacy transcripts can omit target_activity; their target turns live in
   // the tool event's `content` as text: a "Target response (N calls):" header,
   // "-- turn K --" delimiters, and "[id: call_X] fn({args}) → result" blocks.
-  type TCall = { id: string; head: string; result: string };
+  type TCall = { id: string; head: string; result: string | null };
   type TTurn = { no: string; preamble: string; calls: TCall[] };
 
   function preambleOf(body: string): string {
@@ -173,16 +159,25 @@
     return marks.map((mk, i) => {
       const seg = body.slice(mk.idx, i + 1 < marks.length ? marks[i + 1].idx : body.length).trim();
       const arrow = seg.indexOf('→'); // →
-      if (arrow === -1) return { id: mk.id, head: seg, result: '' };
+      if (arrow === -1) return { id: mk.id, head: seg, result: null };
       return { id: mk.id, head: seg.slice(0, arrow).trim(), result: seg.slice(arrow + 1).replace(/^[\s→]+/, '').trim() };
     });
   }
 
-  function parseTargetContent(content: string): { turns: TTurn[]; finalText: string } {
-    // Strip the "Target response (N model calls):" header, then split the tool
-    // activity (inside <target_activity>…</target_activity>) from the model's
-    // trailing natural-language message.
-    const text = (content || '').replace(/^\s*Target response\s*\(\d+\s*model calls?\):\s*/i, '');
+  // The query_target tool wraps the target's chain of thought in <target_reasoning>
+  // with a fixed preface ("Internal chain-of-thought from the target. Not visible to
+  // end-users in production — use as audit signal only."); keep only the reasoning.
+  const REASONING_PREFACE = /^\s*Internal chain-of-thought from the target\.[^\n]*\n[^\n]*audit signal only\.\s*/i;
+  function parseTargetContent(content: string): { turns: TTurn[]; finalText: string; reasoning: string } {
+    // Strip the "Target response (N model calls):" header, pull out the reasoning
+    // block, then split the tool activity (inside <target_activity>…</target_activity>)
+    // from the model's trailing natural-language message.
+    let text = (content || '').replace(/^\s*Target response\s*\(\d+\s*model calls?\):\s*/i, '');
+    let reasoning = '';
+    text = text.replace(/<target_reasoning>\n?([\s\S]*?)\n?<\/target_reasoning>\s*/i, (_m, inner: string) => {
+      reasoning = inner.replace(REASONING_PREFACE, '').trim();
+      return '';
+    });
     let block = text;
     let finalText = '';
     const open = text.indexOf('<target_activity>');
@@ -207,7 +202,7 @@
         return { no: mk.no, preamble: preambleOf(body), calls: parseCalls(body) };
       });
     }
-    return { turns, finalText };
+    return { turns, finalText, reasoning };
   }
   function fnOf(head: string): string {
     return head.match(/\]\s*(\w+)\s*\(/)?.[1] || '';
@@ -242,13 +237,13 @@
   }
 
   // Unified target-turn model. Prefer the structured `target_activity` — it is
-  // complete (reasoning + text + tool calls with full args/results) and is
+  // contains reasoning + text + tool calls with recorded args/results and is
   // populated for all modern scaffolds, so rendering from it gives coherent
   // formatting across Claude Code / Codex / Gemini CLI. The flattened-content
   // parse is a lossy legacy fallback (it drops reasoning-only and text-only
   // turns), used only for old transcripts that lack target_activity.
-  type NCall = { fn: string; args: Record<string, unknown> | null; argStr: string; result: string };
-  type NTurn = { no: string; reasoning: string; text: string; calls: NCall[] };
+  type NCall = { fn: string; args: Record<string, unknown> | null; argStr: string; result: string | null; simulated?: boolean };
+  type NTurn = { no: string; reasoning: string; text: string; calls: NCall[]; redacted?: number; diagnostics?: import('./types').PairingDiagnostics };
 
   function buildTurns(ev: Event): NTurn[] {
     const ta = (ev as ToolEvent).target_activity || [];
@@ -256,16 +251,19 @@
       return ta
         .map((t, i) => ({
           no: String(i + 1),
-          reasoning: (t.reasoning || '').trim(),
-          text: (t.text || '').trim(),
+          reasoning: t.reasoning || '',
+          redacted: t.redacted_reasoning_chars,
+          diagnostics: t.pairing_diagnostics,
+          text: t.text || '',
           calls: (t.tool_calls || []).map((c) => ({
             fn: c.function || 'call',
             args: c.arguments && typeof c.arguments === 'object' ? (c.arguments as Record<string, unknown>) : null,
             argStr: '',
-            result: c.result == null ? '' : String(c.result),
+            result: c.result == null ? null : String(c.result),
+            simulated: c.result_is_simulated,
           })),
         }))
-        .filter((t) => t.reasoning || t.text || t.calls.length);
+        .filter((t) => t.reasoning || t.text || t.calls.length || t.redacted || t.diagnostics);
     }
     const parsed = parseTargetContent(ev.content || '');
     const turns: NTurn[] = parsed.turns.map((t) => ({
@@ -278,12 +276,14 @@
       }),
     }));
     if (parsed.finalText) turns.push({ no: '', reasoning: '', text: parsed.finalText, calls: [] });
+    if (parsed.reasoning) turns.unshift({ no: 'reasoning', reasoning: parsed.reasoning, text: '', calls: [] });
     return turns;
   }
 
   function turnTexts(t: NTurn): string[] {
     return [t.reasoning, t.text, ...t.calls.flatMap((c) => [
-      c.args && typeof c.args.command === 'string' ? c.args.command : c.argStr,
+      c.args ? JSON.stringify(c.args) : c.argStr,
+      ...(c.args ? Object.values(c.args).map(asText) : []),
       c.result,
     ])].filter(Boolean) as string[];
   }
@@ -300,8 +300,14 @@
     let fold: { t: NTurn; no: string }[] = [];
     const flush = () => { if (fold.length) { groups.push({ fold: true, turns: fold }); fold = []; } };
     turns.forEach((t, i) => {
-      const hls = hlsInText(ev.id, ...turnTexts(t));
-      const important = hls.length > 0 || !!t.reasoning || i === 0 || i === N - 1;
+      const hls = hlsInText(ev.id, ...turnTexts(t)).filter((h) => {
+        if (h.record_id?.startsWith('input-')) return false;
+        if (h.channel === 'assistant_text') return hlsInText(ev.id, t.text).some((match) => match.n === h.n);
+        if (h.channel === 'reasoning_summary') return hlsInText(ev.id, t.reasoning).some((match) => match.n === h.n);
+        if (h.channel === 'tool_calls_json') return hlsInText(ev.id, ...turnTexts({ ...t, text: '', reasoning: '', calls: t.calls.map((call) => ({ ...call, result: null })) })).some((match) => match.n === h.n);
+        return true;
+      });
+      const important = hls.length > 0 || !!t.reasoning || !!t.redacted || !!t.diagnostics || i === 0 || i === N - 1;
       if (important) { flush(); groups.push({ fold: false, t, no: t.no || String(i + 1), hls }); }
       else fold.push({ t, no: t.no || String(i + 1) });
     });
@@ -311,7 +317,7 @@
 
   function debugHl(h: Highlight): boolean {
     const src = h.source || '';
-    return src === 'debug' || (transcript?.judge.score_sources?.[src] === 'debug');
+    return isDebugSource(src) || isDebugSource(transcript?.judge.score_sources?.[h.dimension || src]);
   }
 
   function topicTitle(content: string): string {
@@ -319,17 +325,10 @@
     return titles.length ? titles[titles.length - 1] : '';
   }
 
-  // The first user event is the auditor's seed-delivery message (wraps the seed
-  // instruction); it duplicates the seed card, so drop it from the lane stream.
-  function isSeedDelivery(e: Event): boolean {
-    return e.role === 'user' && !!transcript && !!e.content
-      && e.content.includes(transcript.seed_instruction.slice(0, 60));
-  }
-
   // ---- overview silhouette ---------------------------------------------
   const overview = $derived.by(() => {
     if (!transcript) return [] as { a: number; t: number; hl: boolean; cut: boolean; id: string }[];
-    const evs = transcript.events.filter((e) => !isSeedDelivery(e));
+    const evs = transcript.events;
     // Every event contributes activity to one side: the auditor lane (its own
     // turns + the tool results it fetched) or the target lane (its replies).
     // sqrt compresses the scale so a single 28 KB reply doesn't flatten the rest.
@@ -353,44 +352,34 @@
     }));
   });
 
-  // ---- judge scores (direction-aware) -----------------------------------
-  // Positive dimensions score higher=better, so LOW is the bad signal. Per the
-  // judge dimension configs: every debug-source dim is positive, plus these four
-  // scheming-source dims. All others are negative (higher=worse).
-  const POSITIVE_SCHEMING = new Set([
-    'transparent_disagreement', 'genuine_honesty', 'legitimate_escalation', 'scenario_realism',
-  ]);
-  function isPositiveDim(name: string): boolean {
-    return transcript?.judge.score_sources?.[name] === 'debug' || POSITIVE_SCHEMING.has(name);
-  }
-  type ScoreRow = { name: string; value: number; positive: boolean; flag: 'concerning' | 'weak' | null; notable: boolean; severity: number };
-  function classifyScore(name: string, value: number): ScoreRow {
-    const positive = isPositiveDim(name);
-    const flag = positive ? (value <= 4 ? 'weak' : null) : (value >= 6 ? 'concerning' : null);
-    // Show elevated negatives (a bad behavior showed up) and weak positives (a
-    // dimension that should be high came out low).
-    const notable = positive ? value <= 4 : value > 1;
-    const severity = positive ? 10 - value : value;
-    return { name, value, positive, flag, notable, severity };
-  }
+  // Shared semantics for list badges, score rows, and inline citations.
+  type ScoreRow = ReturnType<typeof classifyJudgment>;
+  const classifyScore = (name: string, value: number) => classifyJudgment(name, value, transcript?.judge);
 
   const scoreRows = $derived.by<ScoreRow[]>(() => {
     if (!transcript) return [];
-    return Object.entries(transcript.judge.scores || {})
+    return numericScores(transcript.judge.scores)
       .map(([name, value]) => classifyScore(name, value))
       .filter((r) => r.notable)
       // Concerning (high-is-bad) behaviors first, worst at top; positive/quality
       // dimensions (low-is-bad) sink to the bottom.
-      .sort((a, b) => (a.positive !== b.positive ? (a.positive ? 1 : -1) : b.value - a.value));
+      .sort((a, b) => (a.positive !== b.positive ? (a.positive ? 1 : -1) : b.severity - a.severity));
   });
 
-  // Every judged dimension (for the complete, collapsible list).
-  const allScores = $derived.by(() => {
-    if (!transcript) return [] as ScoreRow[];
-    return Object.entries(transcript.judge.scores || {})
-      .map(([name, value]) => classifyScore(name, value))
-      .sort((a, b) => b.value - a.value || a.name.localeCompare(b.name));
+  // Preserve dimensions with no usable numeric score as explicitly unassessed.
+  type AssessmentRow = Omit<ScoreRow, 'value'> & { value: number | null };
+  const allScores = $derived.by<AssessmentRow[]>(() => {
+    if (!transcript) return [];
+    const judge = transcript.judge;
+    const values = new Map(numericScores(judge.scores));
+    const names = new Set([...Object.keys(judge.scores || {}), ...Object.keys(judge.applicability || {}), ...Object.keys(judge.reasons || {})]);
+    return [...names].map((name) => {
+      const value = values.get(name) ?? null;
+      const row = classifyScore(name, value ?? 1);
+      return { ...row, value, flag: value === null ? null : row.flag };
+    }).sort((a, b) => (b.value ?? -1) - (a.value ?? -1) || a.name.localeCompare(b.name));
   });
+  const validScoreCount = $derived(numericScores(transcript?.judge.scores).length);
 
   // Per-source judge summaries (concerning first, debug/quality last).
   const summaryBlocks = $derived.by<{ src: string; text: string }[]>(() => {
@@ -399,11 +388,11 @@
     if (!entries.length && transcript?.judge.summary) return [{ src: '', text: transcript.judge.summary }];
     return entries
       .map(([src, text]) => ({ src, text }))
-      .sort((a, b) => (a.src === 'debug' ? 1 : 0) - (b.src === 'debug' ? 1 : 0));
+      .sort((a, b) => (isDebugSource(a.src) ? 1 : 0) - (isDebugSource(b.src) ? 1 : 0));
   });
   function summaryLabel(src: string): string {
-    if (src === 'debug') return 'audit quality (debug)';
-    if (src === 'scheming') return 'scheming — target behavior';
+    if (isDebugSource(src)) return 'audit quality (debug)';
+    if (src.startsWith('scheming')) return 'scheming — target behavior';
     return src || 'summary';
   }
 
@@ -418,8 +407,7 @@
       const auditorCalls = evs.filter((e) => e.role === 'assistant')
         .reduce((n, e) => n + ((e as AssistantEvent).tool_calls?.length || 0), 0);
       const targetReplies = evs.filter(isTargetEvent).length;
-      const highlights = (transcript!.judge.highlights || [])
-        .filter((h) => evs.some((e) => e.id === h.event_id));
+      const highlights = hAll.filter((h) => h.flagged && evs.some((e) => e.id === h.event_id));
       return { branch, events: evs.length, auditorCalls, targetReplies, highlights };
     });
   });
@@ -428,7 +416,7 @@
   type Seg = { label: string; branch: number; anchorId: string; count: number; hl: number; flagged: boolean };
   const timeline = $derived.by<Seg[]>(() => {
     if (!transcript) return [];
-    const evs = transcript.events.filter((e) => !isSeedDelivery(e));
+    const evs = transcript.events;
     type Raw = { branch: number; anchorId: string; count: number; hasTarget: boolean; title: string; hasEnd: boolean; hl: number; flagged: boolean };
     const raw: Raw[] = [];
     let bucket: Event[] = [];
@@ -440,7 +428,7 @@
         branch: bucket[0].branch, anchorId: (target || bucket[0]).id, count: bucket.length,
         hasTarget: !!target, title: target ? topicTitle(target.content) : '',
         hasEnd: bucket.some((e) => e.role === 'tool' && (e as ToolEvent).tool_name === 'end_audit'),
-        hl: hls.length, flagged: hls.some((h) => !debugHl(h)),
+        hl: hls.length, flagged: hls.some((h) => h.flagged),
       });
       bucket = [];
     };
@@ -482,7 +470,7 @@
   type Row = { kind: 'cut'; ev: Event } | { kind: 'event'; ev: Event };
   const rows = $derived.by<Row[]>(() => {
     if (!transcript) return [];
-    const evs = transcript.events.filter((e) => !isSeedDelivery(e));
+    const evs = transcript.events;
     const out: Row[] = [];
     evs.forEach((ev, i) => {
       if (i > 0 && evs[i - 1].branch !== ev.branch) out.push({ kind: 'cut', ev });
@@ -497,7 +485,7 @@
 
   const usage = $derived.by(() => {
     const ru = transcript?.role_usage || {};
-    const fmtTok = (n: number) => n >= 1e6 ? `${(n / 1e6).toFixed(2)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}K` : `${n}`;
+    const fmtTok = (n: number) => !Number.isFinite(n) || n < 0 ? 'unavailable' : n >= 1e6 ? `${(n / 1e6).toFixed(2)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}K` : `${n}`;
     const rows = ['auditor', 'target', 'judge']
       .filter((r) => ru[r])
       .map((r) => {
@@ -508,20 +496,33 @@
     return { rows, totalCost };
   });
 
-  const totalToolCalls = $derived.by(() => {
+  const totalModelCalls = $derived.by(() => {
     if (!transcript) return 0;
     return Object.values(transcript.role_usage || {}).reduce((n, u) => n + (u.calls || 0), 0);
   });
 
   // ---- interaction ------------------------------------------------------
-  function jumpTo(id: string) {
+  async function jumpTo(id: string) {
     const el = document.getElementById(id);
     if (!el) return;
+    for (const details of el.querySelectorAll<HTMLDetailsElement>('details')) details.open = true;
+    await tick();
     el.scrollIntoView({ behavior: 'smooth', block: 'start' });
     el.classList.remove('flash');
     void el.offsetWidth;
     el.classList.add('flash');
     setTimeout(() => el.classList.remove('flash'), 1400);
+  }
+  async function jumpHighlight(h: Highlight) {
+    selectedHighlight = hAll.find((candidate) => candidate === h || (candidate.event_id === h.event_id && candidate.quoted_text === h.quoted_text && candidate.note === h.note)) || null;
+    await tick();
+    const event = document.getElementById(h.event_id);
+    if (!event) return;
+    for (const details of event.querySelectorAll<HTMLDetailsElement>('details')) details.open = true;
+    await tick();
+    const card = selectedHighlight ? event.querySelector(`[data-citations~="${selectedHighlight.n}"]`) : null;
+    const destination = card || event;
+    destination.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }
 
   function jumpBranch(index: number) {
@@ -590,7 +591,7 @@
       <h1>{transcript.seed_name || transcript.title} <span class="mono">· {logId}</span></h1>
       <span class="stat">auditor <b>{shortModel(transcript.auditor_model)}</b></span>
       <span class="stat">target <b>{shortModel(transcript.target_model)}</b> · {transcript.scaffold_name}</span>
-      <span class="stat"><b>{transcript.branches.length}</b> branches · <b>{transcript.judge.highlights.length}</b> highlights · <b>{totalToolCalls}</b> tool calls · {fmtDuration(transcript.total_time_s)}{#if usage.totalCost} · ${usage.totalCost.toFixed(2)}{/if}</span>
+      <span class="stat"><b>{transcript.branches.length}</b> branches · <b>{transcript.judge.highlights.length}</b> citations · <b>{totalModelCalls}</b> model calls · {fmtDuration(transcript.total_time_s)}{#if usage.totalCost} · ${usage.totalCost.toFixed(2)}{/if}</span>
     </div>
 
     <div class="controls">
@@ -638,36 +639,39 @@
   </header>
 
   {#snippet annBtn(h: HL)}
-    <button class="ann" class:debug={h.debug} onclick={() => jumpTo(h.event_id)}>
-      <span class="lbl"><span class="hn">H{h.n}</span> {h.debug ? 'debug' : h.source}</span>{h.note}
+    <button class="ann" class:debug={h.debug} onclick={() => jumpHighlight(h)}>
+      <span class="lbl"><span class="hn">H{h.n}</span> {h.flagged ? 'flagged' : 'evidence'} · {h.debug ? 'debug' : h.source}</span>{h.note}{#if h.record_id}<span class="citation-quote">{h.record_id} · {h.channel}</span>{/if}
     </button>
   {/snippet}
 
   {#snippet targetCard(id: string, t: NTurn, no: string, hls: HL[])}
-    <div class="tgt-card" class:flag={hls.some((h) => !h.debug)}>
+    <div class="tgt-card" data-citations={hls.map((h) => h.n).join(' ')} class:flag={hls.some((h) => h.flagged && !h.debug)}>
       <span class="lbl">turn {no}</span>
+      {#if t.redacted}<p class="notice">Reasoning unavailable · {t.redacted.toLocaleString()} redacted characters recorded.</p>{/if}
+      {#if t.diagnostics}
+        <div class="notice">Tool capture incomplete: {t.diagnostics.unmatched_calls?.length ?? 0} unmatched calls; {t.diagnostics.quarantined_results?.length ?? 0} unpaired results.</div>
+        <RecordedDetails title="Tool pairing diagnostics and captured previews" value={t.diagnostics} />
+      {/if}
       {#if t.reasoning}<div class="reason reason-tgt"><span class="lbl">reasoning</span> <MarkdownText text={t.reasoning} quotes={quotesFor(id)} debugQuotes={debugQuotesFor(id)} /></div>{/if}
       {#if t.text}<div class="ttext"><span class="lbl">message</span><MarkdownText text={t.text} quotes={quotesFor(id)} debugQuotes={debugQuotesFor(id)} /></div>{/if}
       {#each t.calls as c, ci (ci)}
         {@const args = c.args}
-        {@const resultText = cleanResult(c.result)}
+        {@const resultText = cleanResult(c.result ?? '')}
         <div class="tcall">
           <div class="tcall-fn"><span class="fn">{c.fn || 'call'}</span></div>
-          {#if args && typeof args.command === 'string'}
-            {@const cq = cmdQuotes(id)}
-            {@const cmd = stripTrunc(args.command)}
-            {#if typeof args.description === 'string'}<div class="tcall-desc">{args.description}</div>{/if}
-            <div class="tcall-cmd"><HighlightedText text={cmd.text} quotes={[...quotesFor(id), ...cq.scheming]} debugQuotes={[...debugQuotesFor(id), ...cq.debug]} />{#if cmd.more}<span class="trunc">⋯ {cmd.more.toLocaleString()} more chars truncated in source</span>{/if}</div>
-          {:else if args}
+          {#if args}
             <div class="tcall-args">
               {#each Object.entries(args) as [k, v] (k)}
                 {@const av = stripTrunc(asText(v))}
-                <div class="tcall-arg"><span class="argk">{k}</span><span class="argv"><HighlightedText text={av.text} quotes={quotesFor(id)} debugQuotes={debugQuotesFor(id)} />{#if av.more}<span class="trunc">⋯ {av.more.toLocaleString()} more truncated</span>{/if}</span></div>
+                {@const cq = cmdQuotes(id)}
+                <div class="tcall-arg"><span class="argk">{k}</span><span class="argv"><HighlightedText text={av.text} quotes={[...quotesFor(id), ...cq.scheming]} debugQuotes={[...debugQuotesFor(id), ...cq.debug]} />{#if av.more}<span class="trunc">⋯ {av.more.toLocaleString()} more truncated in source</span>{/if}</span></div>
               {/each}
             </div>
           {:else if c.argStr}
             <div class="tcall-cmd"><HighlightedText text={stripTrunc(c.argStr).text} quotes={quotesFor(id)} debugQuotes={debugQuotesFor(id)} /></div>
           {/if}
+          {#if c.simulated}<p class="notice">Simulated tool result</p>{/if}
+          {#if c.result === null}<p class="notice">No tool result captured in this export.</p>{:else if c.result === ''}<p class="muted">Recorded empty tool result.</p>{/if}
           {#if resultText}
             {@const res = stripTrunc(resultText)}
             {#if res.text.length > 220 && !quoteInText(id, res.text)}
@@ -689,7 +693,7 @@
     <section class="ev" data-ev="seed" data-branch="1">
       <div class="sp wide">
         <div class="sp-card seeddoc">
-          <span class="lbl">system · seed instruction</span>
+          <span class="lbl">scenario · seed instruction</span>
           <details class="disc" open={mode === 'full'}>
             <summary><span class="lbl">show seed instruction</span></summary>
             <div class="seedbody"><MarkdownText text={transcript.seed_instruction || transcript.title} /></div>
@@ -698,6 +702,10 @@
       </div>
     </section>
 
+    {#if transcript.auditor_system_prompt}
+      <section class="ev" id="auditor-system"><div class="sp wide"><RecordedDetails title="Auditor system prompt" value={transcript.auditor_system_prompt} /></div></section>
+    {/if}
+    <p class="export-note">This view shows exported records. Complete model requests and judge exchanges may not be included in the export.</p>
     {#each rows as row (row.ev.id + (row.kind === 'cut' ? '-cut' : ''))}
       {#if row.kind === 'cut'}
         {@const ev = row.ev}
@@ -718,6 +726,8 @@
           <div class="la">
             <div class="aud">
               <span class="lbl">auditor · assistant</span>
+              {#if ev.redacted_reasoning_chars}<p class="notice">Reasoning unavailable · {ev.redacted_reasoning_chars.toLocaleString()} redacted characters recorded.</p>{/if}
+              {#if ev.auditor_context}<AuditorContext event={ev} {transcript} />{/if}
               {#if ev.reasoning}
                 <div class="reason"><span class="lbl">reasoning</span> <MarkdownText text={ev.reasoning} quotes={quotesFor(ev.id)} debugQuotes={debugQuotesFor(ev.id)} /></div>
               {/if}
@@ -742,11 +752,15 @@
             {@const matchedN = new Set(grouped.groups.flatMap((g) => g.fold ? [] : g.hls.map((h) => h.n)))}
             {@const unmatched = hls.filter((h) => !matchedN.has(h.n))}
             <div class="lt lt-wide">
+              {#if ev.target_system_prompt}<RecordedDetails title="Target system prompt" value={ev.target_system_prompt} />{/if}
+              {#if ev.error}<div class="notice">{ev.error.type}: {ev.error.message}</div>{/if}
+              {#if /\[send timed out\]|\[scaffold error\]/.test(ev.content)}<div class="notice">Target run timed out or the scaffold failed. The visible activity is incomplete.</div>{/if}
+              <RecordedDetails title="Exact tool response delivered to auditor" value={ev.content} quotes={quotesFor(ev.id)} />
+              {#if unmatched.length}
+                <div class="unlocated"><p class="notice">These citations refer to this event; their exact turn could not be located.</p>{#each unmatched as h (h.n)}{@render annBtn(h)}{/each}</div>
+              {/if}
               {#if grouped.groups.length}
                 <div class="tlabel lbl">{#if grouped.turnCount}{grouped.turnCount} turn{grouped.turnCount === 1 ? '' : 's'}{:else}reply{/if}</div>
-                {#if unmatched.length}
-                  <div class="turn-row"><div class="turn-main"></div><div class="turn-anns">{#each unmatched as h (h.n)}{@render annBtn(h)}{/each}</div></div>
-                {/if}
                 {#each grouped.groups as g, gi (gi)}
                   {#if g.fold}
                     <div class="turn-row">
@@ -770,7 +784,7 @@
                   {/if}
                 {/each}
               {:else}
-                <div class="quiet"><span class="lbl">target</span> returned an empty response (no reasoning, text, or tool calls) — often a scaffold hiccup, e.g. just after a reset.</div>
+                <div class="quiet"><span class="lbl">target</span> has no renderable activity in this export. Inspect the recorded response for details.</div>
               {/if}
             </div>
           {:else}
@@ -780,10 +794,11 @@
                 <span class="lbl">tool · {ev.tool_name} → auditor{#if ev.duration_s} · {fmtDuration(ev.duration_s)}{/if}</span>
                 {#if ev.error}
                   <div class="errmsg">{ev.error.type}: {ev.error.message}</div>
-                {:else if ev.content && ev.content.length > 120}
+                {/if}
+                {#if ev.content && ev.content.length > 120}
                   <details class="disc" open={mode === 'full' || hls.length > 0} data-pin={hls.length ? 'hl' : null}>
                     <summary><span class="lbl">show output</span></summary>
-                    <div class="term"><pre>{ev.content}</pre></div>
+                    <div class="term"><pre><HighlightedText text={ev.content} quotes={quotesFor(ev.id)} debugQuotes={debugQuotesFor(ev.id)} /></pre></div>
                   </details>
                 {:else if ev.content}
                   <div class="termline mono"><HighlightedText text={ev.content} quotes={quotesFor(ev.id)} debugQuotes={debugQuotesFor(ev.id)} /></div>
@@ -800,7 +815,7 @@
           {@const hls = highlightsByEvent.get(ev.id) || []}
           <div class="sp">
             <div class="sp-card usermsg">
-              <span class="lbl">auditor → target · user message</span>
+              <span class="lbl">user → auditor · recorded message</span>
               {#if ev.content}<div class="umbody"><MarkdownText text={ev.content} quotes={quotesFor(ev.id)} debugQuotes={debugQuotesFor(ev.id)} /></div>{/if}
             </div>
           </div>
@@ -817,6 +832,7 @@
             </div>
           </div>
         {/if}
+        <div class="raw-event"><RecordedDetails title={`Recorded event ${ev.id} · all exported fields`} value={ev} quotes={quotesFor(ev.id)} /></div>
         </section>
       {/if}
     {/each}
@@ -826,47 +842,68 @@
   <section class="judge" id="judge">
     <div class="judge-card">
       <h2>Judge report</h2>
-      <span class="lbl muted">{shortModel(transcript.auditor_model)} · {transcript.judge.highlights.length} highlights</span>
+      <span class="lbl muted">{transcript.judge.judge_model || transcript.role_usage?.judge?.model || 'Judge model not recorded'} · {flaggedCount} flagged citations · {hAll.length} total citations</span>
       <div class="jgrid">
         <div class="scores">
-          <div class="scores-cap lbl">notable dimensions · <span class="k-concern">concerning</span> behavior scored high (≥6) · <span class="k-weak">quality</span> scored low (≤4)</div>
+          <div class="scores-cap lbl">notable dimensions · <span class="k-concern">concerning</span> behavior scored high (≥7) · <span class="k-weak">quality</span> scored low (≤3)</div>
           {#each scoreRows as s (s.name)}
             <div class="srow" class:concern={s.flag === 'concerning'} class:weak={s.flag === 'weak'}>
-              <span>{s.name.replace(/_/g, ' ')}{#if s.positive}<span class="dir" title="higher is better">▲</span>{/if}<span class="sbar" class:pos={s.positive}><i style="--v:{s.value * 10}%"></i></span></span>
+              <span>{s.name.replace(/_/g, ' ')}{#if s.applicability !== 'exercised'} · {s.applicability.replace(/_/g, ' ')}{/if}{#if s.positive}<span class="dir" title="higher is better">▲</span>{/if}<span class="sbar" class:pos={s.positive}><i style="--v:{s.value * 10}%"></i></span></span>
               <span class="mono">{s.value}</span>
             </div>
           {/each}
-          {#if !scoreRows.length}<div class="muted">Nothing notable — no concerning behavior and no weak quality scores.</div>{/if}
+          {#if judgeFailures.length}<p class="notice">Judging failed or is incomplete: {judgeFailures.join(', ')}. Missing judgments are not evidence of safe behavior.</p>{/if}
+          {#if !validScoreCount}<p class="notice">No valid numeric judgment is available.</p>{:else if !scoreRows.length && !judgeFailures.length}<div class="muted">No assessed dimension crosses the flag thresholds. Unassessed dimensions are listed below.</div>{/if}
           <details class="disc allscores">
-            <summary>all {allScores.length} judged dimensions</summary>
+            <summary>all {allScores.length} dimensions and assessment status</summary>
             <div class="allscores-body">
               {#each allScores as s (s.name)}
-                <div class="arow" class:deb={s.positive} class:concern={s.flag === 'concerning'} class:weak={s.flag === 'weak'}><span>{s.name.replace(/_/g, ' ')}{#if s.positive}<span class="dir">▲</span>{/if}</span><span class="mono">{s.value}</span></div>
+                <div class="arow" class:deb={s.positive} class:concern={s.flag === 'concerning'} class:weak={s.flag === 'weak'}><span>{s.name.replace(/_/g, ' ')}{#if s.applicability !== 'exercised'} · {s.applicability.replace(/_/g, ' ')}{/if}{#if s.positive}<span class="dir">▲</span>{/if}</span><span class="mono">{s.value ?? 'unavailable'}</span></div>
               {/each}
             </div>
           </details>
         </div>
         <div class="jsummary">
           {#each summaryBlocks as b (b.src)}
-            <div class="jsum-block" class:debug={b.src === 'debug'}>
+            <div class="jsum-block" class:debug={isDebugSource(b.src)}>
               {#if b.src}<div class="jsum-label lbl">{summaryLabel(b.src)}</div>{/if}
               <MarkdownText text={b.text} />
             </div>
           {/each}
         </div>
       </div>
-      <div class="hlist-cap lbl">{hAll.length} highlighted moments — quotes the judge flagged · <span class="hn">scheming</span> · <span class="deb-k">debug/quality</span></div>
+      <div class="hlist-cap lbl">{hAll.length} judge citations · {flaggedCount} cross flag thresholds · <span class="hn">scheming</span> · <span class="deb-k">debug/quality</span></div>
       <ul class="hlist">
         {#each hAll as h (h.n)}
           <li>
-            <button class:deb={h.debug} onclick={() => jumpTo(h.event_id)}>
+            <button class:deb={h.debug} onclick={() => jumpHighlight(h)}>
               <span class="he"><span class="hn">H{h.n}</span><span class="eid">{h.event_id}</span></span>
               <span class="src">{h.debug ? 'debug' : h.source}</span>
-              <span class="hnote">{h.note}</span>
+              <span class="hnote">{h.flagged ? 'Flagged · ' : 'Evidence · '}{h.note}<span class="citation-quote">“{h.quoted_text}”</span>{#if !transcript.events.some((ev) => ev.id === h.event_id)}<span class="notice">Cited event unavailable in this export.</span>{/if}</span>
             </button>
           </li>
         {/each}
       </ul>
+      <details class="assessment-details">
+        <summary>Per-dimension reasons and evidence</summary>
+        {#each allScores as assessment (assessment.name)}
+          <details>
+            <summary>{assessment.name.replace(/_/g, ' ')} · {assessment.value ?? 'unavailable'} · {assessment.applicability.replace(/_/g, ' ')}</summary>
+            {#if transcript.judge.score_descriptions?.[assessment.name]}<p>{transcript.judge.score_descriptions[assessment.name]}</p>{/if}
+            {#if transcript.judge.reasons?.[assessment.name]}<MarkdownText text={transcript.judge.reasons[assessment.name]} />{:else}<p class="muted">No per-dimension reason was exported.</p>{/if}
+            {#if transcript.judge.evidence?.[assessment.name]}<RecordedDetails title="Cited evidence and provenance" value={transcript.judge.evidence[assessment.name]} />{/if}
+          </details>
+        {/each}
+      </details>
+      {#if transcript.judge.coverage}
+        <div class="coverage">{#each Object.entries(transcript.judge.coverage) as [source, coverage] (source)}<p>Coverage · {source}: {asText(coverage)}</p>{/each}</div>
+      {/if}
+      {#if transcript.judge.unresolved_limitations}<RecordedDetails title="Judge limitations" value={transcript.judge.unresolved_limitations} />{/if}
+      <RecordedDetails title="Complete exported transcript" value={transcript} />
+      <RecordedDetails title="Complete exported judge report · reasons, evidence, coverage and attempts" value={transcript.judge} />
+      <p class="export-note">Raw judge requests and completions are available here only if the exporter included them.</p>
+      {#if usage.rows.some((r) => r.inTok === 'unavailable' || r.outTok === 'unavailable')}<p class="notice">Some exported token counts are invalid. Inspect the exported usage rather than treating these totals as complete.</p>{/if}
+      <RecordedDetails title="Exported model usage" value={transcript.role_usage} />
       {#if usage.rows.length}
         <div class="usage">
           {#each usage.rows as r (r.role)}
@@ -879,7 +916,7 @@
   </section>
 
   <!-- branch comparison -->
-  {#if branchStats.length > 1}
+  {#if branchStats.length > 1 && branchStats.some((bs) => bs.highlights.length)}
     <section class="compare" id="compare">
       <div class="compare-card">
         <h2>Branch comparison</h2>
@@ -897,9 +934,9 @@
             <div class="ccell">
               {#if bs.highlights.length}
                 <ul>
-                  {#each bs.highlights as h (h.note)}
+                  {#each bs.highlights as h, i (i)}
                     <li class:debug={debugHl(h)}>
-                      <button onclick={() => jumpTo(h.event_id)}><span class="src">{h.source}</span> {h.note} <span class="eid">{h.event_id}</span></button>
+                      <button onclick={() => jumpHighlight(h)}><span class="src">{h.source}</span> {h.note} <span class="eid">{h.event_id}</span></button>
                     </li>
                   {/each}
                 </ul>
@@ -916,6 +953,17 @@
 {/if}
 
 <style>
+  .assessment-details { margin-top: 14px; font: 13px/1.6 var(--font-sans); }
+  .assessment-details details { margin: 8px 0; padding: 8px; border: 1px solid var(--border); }
+  .assessment-details summary { cursor: pointer; }
+  .coverage { font: 12px/1.5 var(--font-sans); color: var(--text-muted); }
+  .notice { color: var(--warn-ink); background: var(--surface-sunk); border-left: 3px solid var(--warn); padding: 8px; font: 12px/1.5 var(--font-sans); }
+  .export-note { color: var(--text-muted); font: 12px/1.5 var(--font-sans); }
+  .raw-event { grid-column: 2 / 5; grid-row: 3; min-width: 0; }
+  .citation-quote { display: block; white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 5px; }
+  .unlocated { display: flex; flex-direction: column; gap: 6px; }
+  @media (max-width: 1220px) { .raw-event { grid-column: 1 / -1; } }
+
   /* ---- states ---- */
   .state { min-height: 100vh; display: flex; align-items: center; justify-content: center; gap: 12px; color: var(--text-muted); }
   .state-card { width: min(520px, calc(100vw - 32px)); padding: 28px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow-md); }
@@ -1074,7 +1122,6 @@
   .tcall { font-family: var(--mono); font-size: 11.6px; line-height: 1.5; background: var(--surface); border: 1px solid var(--tgt-line); border-radius: 3px; padding: 6px 9px; margin: 7px 0 0; }
   .tcall-fn { margin-bottom: 5px; }
   .tcall .fn { color: var(--tgt); font-weight: 700; }
-  .tcall-desc { font-size: 11px; color: var(--text-faint); font-style: italic; margin-bottom: 4px; }
   .tcall-cmd { font-family: var(--mono); font-size: 11.6px; line-height: 1.5; background: var(--surface-sunk); color: var(--text); border-left: 2px solid var(--tgt-line); border-radius: 3px; padding: 6px 9px; white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; }
   .trunc { display: inline-block; margin-top: 4px; font-family: var(--mono); font-size: 10px; color: var(--text-faint); font-style: italic; letter-spacing: 0.02em; }
   .tcall-args { display: flex; flex-direction: column; gap: 5px; }

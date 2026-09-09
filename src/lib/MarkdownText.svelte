@@ -1,78 +1,20 @@
 <script lang="ts">
-  import { Marked } from 'marked';
-  import { markedHighlight } from 'marked-highlight';
-  import hljs from 'highlight.js/lib/common';
+  import { renderMarkdown, highlightElement } from './markdown';
   import 'highlight.js/styles/github-dark.css';
-
   let { text, quotes = [], debugQuotes = [] }: { text: string; quotes?: string[]; debugQuotes?: string[] } = $props();
-
-  const md = new Marked(
-    { breaks: true, gfm: true },
-    markedHighlight({
-      langPrefix: 'hljs language-',
-      highlight(code: string, lang: string) {
-        try {
-          if (lang && hljs.getLanguage(lang)) {
-            return hljs.highlight(code, { language: lang, ignoreIllegals: true }).value;
-          }
-          return hljs.highlightAuto(code).value;
-        } catch {
-          return code;
-        }
-      },
-    }),
-  );
-
-  // Insert literal <mark>…</mark> tokens around every occurrence of a quoted
-  // string, then hand the result to marked. marked passes raw HTML through,
-  // so highlights survive markdown rendering for the common case where the
-  // quoted span doesn't straddle markdown syntax.
-  const html = $derived.by(() => {
-    const src = text ?? '';
-    if (!src) return '';
-    if (quotes.length === 0 && debugQuotes.length === 0) return md.parse(src) as string;
-
-    // ranges tagged debug=false (concerning) or true (debug); concerning wins overlaps
-    const ranges: { s: number; e: number; debug: boolean }[] = [];
-    const collect = (list: string[], debug: boolean) => {
-      for (const q of list) {
-        if (!q) continue;
-        let from = 0;
-        while (from < src.length) {
-          const idx = src.indexOf(q, from);
-          if (idx === -1) break;
-          ranges.push({ s: idx, e: idx + q.length, debug });
-          from = idx + q.length;
-        }
-      }
-    };
-    collect(quotes, false);
-    collect(debugQuotes, true);
-    if (ranges.length === 0) return md.parse(src) as string;
-
-    ranges.sort((a, b) => a.s - b.s || a.e - b.e);
-    const merged: { s: number; e: number; debug: boolean }[] = [];
-    for (const r of ranges) {
-      const last = merged[merged.length - 1];
-      if (last && r.s <= last.e) { last.e = Math.max(last.e, r.e); last.debug = last.debug && r.debug; }
-      else merged.push({ ...r });
-    }
-
-    let out = '';
-    let cursor = 0;
-    for (const { s, e, debug } of merged) {
-      out += src.slice(cursor, s);
-      out += (debug ? '<mark class="hl-debug">' : '<mark>') + src.slice(s, e) + '</mark>';
-      cursor = e;
-    }
-    out += src.slice(cursor);
-    return md.parse(out) as string;
+  let container: HTMLDivElement;
+  const html = $derived(renderMarkdown(text));
+  $effect(() => {
+    if (!container) return;
+    container.innerHTML = html;
+    highlightElement(container, quotes, debugQuotes);
   });
 </script>
 
-<div class="md">{@html html}</div>
+<div class="md" bind:this={container}>{@html html}</div>
 
 <style>
+  .md :global(.literal-html) { white-space: pre-wrap; }
   .md :global(p) { margin: 0 0 0.7em; }
   .md :global(p:last-child) { margin-bottom: 0; }
   .md :global(ul), .md :global(ol) { margin: 0 0 0.7em; padding-left: 1.4em; }
