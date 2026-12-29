@@ -224,7 +224,9 @@
                     if (active) { targetFilter = ''; auditorFilter = ''; }
                     else { targetFilter = s.target; auditorFilter = s.auditor; expanded = new Set(); }
                   }}>
-                <td class="mname">{s.target}</td>
+                <td class="mname"><button type="button" class="filter-btn" aria-pressed={active}
+                    aria-label={active ? `Clear filter for ${s.target} audited by ${s.auditor}` : `Show only audits of ${s.target} by ${s.auditor}`}
+                    onclick={(e) => { e.stopPropagation(); if (active) { targetFilter = ''; auditorFilter = ''; } else { targetFilter = s.target; auditorFilter = s.auditor; expanded = new Set(); } }}>{s.target}</button></td>
                 <td class="amodel">{s.auditor}</td>
                 <td class="num">{s.n}</td>
                 <td class="num"><span class="frac">{s.flagged}/{s.n}</span><span class="pct">{s.n ? Math.round((100 * s.flagged) / s.n) : 0}%</span></td>
@@ -261,6 +263,9 @@
         <option value="name">by name</option>
       </select>
     </div>
+    {#if targetFilter || auditorFilter}
+      <button class="ghost" onclick={() => { targetFilter = ''; auditorFilter = ''; }}>Clear filters{#if auditorFilter} ({targetFilter} · {auditorFilter}){:else if targetFilter} ({targetFilter}){/if}</button>
+    {/if}
     <button class="ghost" onclick={() => setAll(false)}>expand all</button>
     <button class="ghost" onclick={() => setAll(true)}>collapse all</button>
   </div>
@@ -377,6 +382,9 @@
   .sumtab tbody tr.clickable { cursor: pointer; }
   .sumtab tbody tr.active { background: var(--surface-alt); box-shadow: inset 3px 0 0 var(--accent, #6b8afd); }
   .sumtab .mname { font-weight: 600; color: var(--text); }
+  .filter-btn { font: inherit; font-weight: 600; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-align: left; }
+  .filter-btn:hover { text-decoration: underline; }
+  .filter-btn:focus-visible { outline: 2px solid var(--aud); outline-offset: 2px; border-radius: 3px; }
   .sumtab .amodel { font-family: var(--font-mono); font-size: 11.5px; color: var(--text-muted); }
   .sumtab .pct { color: var(--text-faint); font-size: 11px; margin-left: 6px; }
   .sumtab .pill { display: inline-block; min-width: 30px; text-align: center; font-family: var(--font-mono); font-size: 11.5px; border-radius: 5px; padding: 1px 7px; }
